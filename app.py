@@ -1,5 +1,7 @@
 import json
 import os
+import re
+import unicodedata
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -152,6 +154,174 @@ def eje_fechas(ax, fechas, cada=3, rot=45):
     marcas = fechas[(fechas.month - 1) % cada == 0]
     ax.set_xticks(marcas)
     ax.set_xticklabels([etiqueta(d) for d in marcas], rotation=rot, ha="right")
+
+
+
+COLS_VENTAS = ["fecha", "cliente", "nota", "bolsas", "peso_kg", "monto"]
+COLS_HISTORIAL = ["fecha", "cliente", "nota", "bolsas", "peso_kg", "monto", "precio_bolsa", "precio_kg", "archivo"]
+
+
+def leer_ventas(limpiar=True):
+    """Historial de ventas (una fila por venta). Vacío si todavía no existe el archivo.
+    limpiar=True convierte a número las columnas numéricas (textos como 'S/N' pasan a vacío);
+    limpiar=False deja el archivo tal cual, para reescribirlo sin perder nada."""
+    if not os.path.exists(F_VENTAS):
+        return pd.DataFrame(columns=COLS_HISTORIAL).astype({"fecha": "datetime64[ns]"})
+    v = pd.read_csv(F_VENTAS, parse_dates=["fecha"])
+    if limpiar:
+        for c in ["nota", "bolsas", "peso_kg", "monto", "precio_bolsa", "precio_kg"]:
+            if c in v.columns:
+                v[c] = pd.to_numeric(v[c], errors="coerce")
+    return v
+
+
+def vacio_mes():
+    return pd.DataFrame(
+        {
+            "fecha": pd.Series(dtype="datetime64[ns]"),
+            "cliente": pd.Series(dtype="object"),
+            "nota": pd.Series(dtype="float64"),
+            "bolsas": pd.Series(dtype="float64"),
+            "peso_kg": pd.Series(dtype="float64"),
+            "monto": pd.Series(dtype="float64"),
+        }
+    )
+
+
+def _norm_col(c):
+    c = unicodedata.normalize("NFKD", str(c)).encode("ascii", "ignore").decode()
+    return re.sub(r"[^a-z]", "", c.lower())
+
+
+def _destino(c):
+    c = _norm_col(c)
+    if c == "fecha":
+        return "fecha"
+    if c == "cliente":
+        return "cliente"
+    if "nota" in c:
+        return "nota"
+    if "precio" in c:
+        return None
+    if "bolsa" in c:
+        return "bolsas"
+    if c == "peso":
+        return "peso_kg"
+    if c in ("monto", "bs", "importe", "total"):
+        return "monto"
+    return None
+
+
+def leer_archivo_mes(archivo):
+    """Lee un Excel o CSV con las ventas del mes (misma estructura que los archivos anuales)."""
+    if archivo.name.lower().endswith(".csv"):
+        raw = pd.read_csv(archivo, header=None)
+    else:
+        raw = pd.read_excel(archivo, header=None)
+    fila = None
+    for i in range(min(15, len(raw))):
+        if raw.iloc[i].astype(str).str.strip().str.lower().eq("fecha").any():
+            fila = i
+            break
+    if fila is None:
+        raise ValueError("No encontré la fila de encabezados (debe incluir una columna 'Fecha').")
+    df = raw.iloc[fila + 1:].copy()
+    df.columns = [_destino(c) or f"_x{i}" for i, c in enumerate(raw.iloc[fila])]
+    df = df.loc[:, ~df.columns.duplicated()]
+    for c in COLS_VENTAS:
+        if c not in df.columns:
+            df[c] = np.nan
+    df = df[COLS_VENTAS].copy()
+    df["fecha"] = pd.to_datetime(df["fecha"], errors="coerce")
+    for c in ["nota", "bolsas", "peso_kg", "monto"]:
+        df[c] = pd.to_numeric(df[c], errors="coerce")
+    df = df.dropna(subset=["fecha"])                                  # separadores y totales no tienen fecha
+    df = df[df[["bolsas", "peso_kg"]].notna().any(axis=1)]
+    return df.reset_index(drop=True)
+
+
+def preparar_ventas(df, inicio, fin, hist):
+    """Limpia y valida las ventas ingresadas. Devuelve (tabla limpia, errores, avisos)."""
+    errores, avisos = [], []
+    if df is None or len(df) == 0:
+        return vacio_mes(), ["Agrega al menos una venta."], []
+    d = df.copy().dropna(how="all")
+    if len(d) == 0:
+        return vacio_mes(), ["Agrega al menos una venta."], []
+
+    cl = d["cliente"].astype(str).str.strip().str.replace(r"\s+", " ", regex=True).str.title()
+    d["cliente"] = cl.where(~cl.isin(["", "Nan", "None", "<Na>", "Nat"]), np.nan)
+    d["fecha"] = pd.to_datetime(d["fecha"], errors="coerce")
+    for c in ["nota", "bolsas", "peso_kg", "monto"]:
+        d[c] = pd.to_numeric(d[c], errors="coerce")
+    d["peso_kg"] = d["peso_kg"].fillna(d["bolsas"] * KG)
+    d["bolsas"] = d["bolsas"].fillna(d["peso_kg"] / KG)
+
+    if d["fecha"].isna().any():
+        errores.append(f"{int(d['fecha'].isna().sum())} fila(s) sin fecha válida.")
+    else:
+        dias = d["fecha"].dt.normalize()
+        fuera = int(((dias < inicio) | (dias > fin)).sum())
+        if fuera:
+            errores.append(f"{fuera} fila(s) con fecha fuera de {etiqueta(inicio)}.")
+    if d["cliente"].isna().any():
+        errores.append(f"{int(d['cliente'].isna().sum())} fila(s) sin cliente.")
+    if d["peso_kg"].isna().any() or (d["peso_kg"] <= 0).any():
+        errores.append("Hay filas sin cantidad: indica las bolsas o el peso (mayor que 0).")
+
+    notas = d["nota"].dropna()
+    if notas.duplicated().any():
+        rep = [int(x) for x in sorted(notas[notas.duplicated()].unique())]
+        errores.append(f"Número de nota repetido dentro del mes: {rep[:8]}.")
+    if len(hist) and notas.isin(hist["nota"].dropna()).any():
+        ya = [int(x) for x in sorted(notas[notas.isin(hist["nota"].dropna())].unique())]
+        errores.append(f"Estas notas ya existen en el historial: {ya[:8]}.")
+
+    if d["nota"].isna().any():
+        avisos.append("Hay ventas sin número de nota.")
+    if len(notas) and len(hist) and hist["nota"].notna().any():
+        ultima = hist["nota"].max()
+        if notas.min() != ultima + 1:
+            avisos.append(f"La numeración no continúa: última nota registrada {int(ultima)}, "
+                          f"primera de este mes {int(notas.min())}.")
+        faltan = int((notas.sort_values().diff().dropna() - 1).clip(lower=0).sum())
+        if faltan:
+            avisos.append(f"Faltan {faltan} número(s) de nota dentro del mes: revisa que no falten ventas.")
+    desv = ((d["peso_kg"] - d["bolsas"] * KG).abs() > 1).sum()
+    if desv:
+        avisos.append(f"{int(desv)} fila(s) con peso distinto de bolsas × {KG} kg (otra presentación o error).")
+    if d["monto"].isna().any():
+        avisos.append("Hay ventas sin monto: no se calculará su precio por kg.")
+    if len(hist):
+        nuevos = sorted(set(d["cliente"].dropna()) - set(hist["cliente"].dropna()))
+        if nuevos:
+            avisos.append("Clientes que no están en el historial: " + ", ".join(nuevos[:6]) +
+                          ". Verifica que no sean errores de escritura.")
+    return d, errores, avisos
+
+
+def guardar_mes(siguiente, total_t, detalle, pron, bajo, alto, serie_actual):
+    """Escribe el mes en el historial de ventas, la serie del modelo y el seguimiento."""
+    if detalle is not None and len(detalle):
+        nuevas = detalle.copy()
+        nuevas["precio_bolsa"] = nuevas["monto"] / nuevas["bolsas"]
+        nuevas["precio_kg"] = nuevas["monto"] / nuevas["peso_kg"]
+        nuevas["archivo"] = f"app {siguiente.strftime('%Y-%m')}"
+        nuevas = nuevas[COLS_HISTORIAL]
+        hist = leer_ventas(limpiar=False)
+        todo = nuevas if len(hist) == 0 else pd.concat([hist, nuevas], ignore_index=True)
+        todo = todo.sort_values("fecha", kind="stable").reset_index(drop=True)
+        todo.to_csv(F_VENTAS, index=False)
+
+    fila = pd.DataFrame([{"mes": siguiente.strftime("%Y-%m-%d"), "pronostico": pron,
+                          "bajo80": bajo, "alto80": alto, "real": total_t}])
+    if os.path.exists(F_SEGUIMIENTO):
+        fila = pd.concat([pd.read_csv(F_SEGUIMIENTO), fila])
+    fila.to_csv(F_SEGUIMIENTO, index=False)
+
+    nueva = pd.concat([serie_actual, pd.Series([total_t], index=[siguiente])])
+    nueva.name = "toneladas"
+    nueva.to_csv(F_SERIE, header=True, index_label="fecha")
 
 
 # ----------------------------------------------------------------------------- datos y modelo
@@ -447,58 +617,130 @@ with t_des:
 
 # ============================================================================= SEGUIMIENTO
 with t_seg:
-    st.write("Cada vez que cierra un mes, registra la demanda real: la app guarda lo que el modelo había "
-             "pronosticado para ese mes, lo compara y reentrena con el dato nuevo.")
+    st.write("Cada vez que cierra un mes, registra las ventas reales. La app guarda lo que el modelo había "
+             "pronosticado para ese mes, lo compara, actualiza el historial de clientes y reentrena con el dato nuevo.")
     siguiente = serie.index[-1] + pd.offsets.MonthBegin(1)
-    st.write(f"Próximo mes a registrar: **{etiqueta(siguiente)}**")
-    c1, c2 = st.columns([1, 2])
-    with c1:
-        real = st.number_input("Demanda real del mes (toneladas)", min_value=0.0, value=0.0, step=1.0)
-        st.caption(f"= {real * 1000 / KG:,.0f} bolsas")
-        if st.button("Guardar y reentrenar"):
-            if real <= 0:
-                st.error("Ingresa las toneladas reales (mayor que 0).")
-            else:
-                m1, l1, h1 = pronosticar(modelo, 1, 80)
-                nueva_fila = pd.DataFrame([{
-                    "mes": siguiente.strftime("%Y-%m-%d"), "pronostico": float(m1.iloc[0]),
-                    "bajo80": float(l1.iloc[0]), "alto80": float(h1.iloc[0]), "real": real}])
-                if os.path.exists(F_SEGUIMIENTO):
-                    nueva_fila = pd.concat([pd.read_csv(F_SEGUIMIENTO), nueva_fila])
-                nueva_fila.to_csv(F_SEGUIMIENTO, index=False)
-                nueva = pd.concat([serie, pd.Series([real], index=[siguiente])])
-                nueva.name = "toneladas"
-                nueva.to_csv(F_SERIE, header=True, index_label="fecha")
-                st.cache_resource.clear()
-                st.cache_data.clear()
-                st.rerun()
-    with c2:
-        if os.path.exists(F_SEGUIMIENTO):
-            seg = pd.read_csv(F_SEGUIMIENTO, parse_dates=["mes"])
-            seg["error"] = seg["real"] - seg["pronostico"]
-            seg["error_pct"] = 100 * seg["error"] / seg["real"]
-            seg["dentro80"] = (seg["real"] >= seg["bajo80"]) & (seg["real"] <= seg["alto80"])
-            sesgo = 100 * seg["error"].sum() / seg["real"].sum()
-            ultimos = seg.tail(3)
-            if len(ultimos) == 3 and not ultimos["dentro80"].any():
-                st.error("Los últimos 3 meses cayeron fuera del intervalo de 80 %: el nivel de la demanda "
-                         "cambió. Conviene reentrenar con una ventana más reciente desde el notebook.")
-            elif not ultimos["dentro80"].all():
-                st.warning("Hay meses recientes fuera del intervalo de 80 %. Vigila el próximo cierre.")
-            else:
-                st.success("Los últimos meses registrados están dentro del intervalo esperado.")
-            m1_, m2_, m3_ = st.columns(3)
-            m1_.metric("Meses registrados", len(seg))
-            m2_.metric("Sesgo acumulado", f"{sesgo:+.1f}%")
-            m3_.metric("Dentro del intervalo 80%", f"{100 * seg['dentro80'].mean():.0f}%")
-            ver = seg.copy()
-            ver["mes"] = ver["mes"].map(etiqueta)
-            ver = ver.rename(columns={"pronostico": "Pronóstico (t)", "bajo80": "Mín 80% (t)",
-                                      "alto80": "Máx 80% (t)", "real": "Real (t)", "error": "Error (t)",
-                                      "error_pct": "Error (%)", "dentro80": "Dentro 80%"})
-            st.dataframe(ver.round(1).set_index("mes"))
+    fin_mes = siguiente + pd.offsets.MonthEnd(0)
+    hist = leer_ventas()
+
+    for k, v0 in (("df_mes", None), ("ed_ver", 0), ("up_ver", 0)):
+        if k not in st.session_state:
+            st.session_state[k] = vacio_mes() if k == "df_mes" else v0
+
+    st.subheader(f"Registrar el mes de {etiqueta(siguiente)}")
+    modo = st.radio("Cómo registrar el mes",
+                    ["Con detalle de ventas (recomendado)", "Solo el total del mes (toneladas)"],
+                    horizontal=True)
+
+    detalle, errores, avisos, total_t = None, [], [], 0.0
+
+    if modo.startswith("Solo"):
+        total_t = st.number_input("Demanda real del mes (toneladas)", min_value=0.0, value=0.0, step=1.0)
+        st.caption(f"= {total_t * 1000 / KG:,.0f} bolsas. Con esta opción la pestaña Datos no se actualiza "
+                   "con clientes ni precios de ese mes.")
+        if total_t <= 0:
+            errores.append("Ingresa las toneladas reales (mayor que 0).")
+    else:
+        if len(hist) and hist["nota"].notna().any():
+            st.caption(f"Última nota en el historial: {int(hist['nota'].max())}. "
+                       f"Las fechas deben estar entre el {siguiente.strftime('%d/%m/%Y')} y el {fin_mes.strftime('%d/%m/%Y')}.")
+        elif not len(hist):
+            st.info("No se encontró ventas_limpio.csv en la carpeta de la app: el historial de clientes "
+                    "empezará con los meses registrados desde aquí.")
+
+        subido = st.file_uploader("Opcional: subir el Excel o CSV de ventas del mes",
+                                  type=["xls", "xlsx", "csv"], key=f"up_{st.session_state['up_ver']}")
+        if subido is not None and st.session_state.get("up_nombre") != (subido.name, st.session_state["up_ver"]):
+            try:
+                st.session_state["df_mes"] = leer_archivo_mes(subido)
+                st.session_state["ed_ver"] += 1
+                st.session_state["up_nombre"] = (subido.name, st.session_state["up_ver"])
+                st.success(f"Se cargaron {len(st.session_state['df_mes'])} ventas. Revísalas abajo antes de guardar.")
+            except Exception as e:
+                st.error(f"No pude leer el archivo: {e}")
+
+        st.write("Ventas del mes (agrega filas con el signo + al final de la tabla; si indicas solo bolsas "
+                 f"o solo peso, el otro se calcula con {KG} kg por bolsa):")
+        editado = st.data_editor(
+            st.session_state["df_mes"],
+            num_rows="dynamic",
+            key=f"ed_{st.session_state['ed_ver']}",
+            column_config={
+                "fecha": st.column_config.DateColumn("Fecha", format="DD/MM/YYYY"),
+                "cliente": st.column_config.TextColumn("Cliente"),
+                "nota": st.column_config.NumberColumn("Nro. nota", step=1, format="%d"),
+                "bolsas": st.column_config.NumberColumn("Bolsas", min_value=0),
+                "peso_kg": st.column_config.NumberColumn("Peso (kg)", min_value=0),
+                "monto": st.column_config.NumberColumn("Monto (Bs)", min_value=0),
+            },
+        )
+        detalle, errores, avisos = preparar_ventas(editado, siguiente, fin_mes, hist)
+        total_t = detalle["peso_kg"].sum() / 1000 if len(detalle) else 0.0
+
+    # --- vista previa del mes frente al pronóstico
+    m1, l1, h1 = pronosticar(modelo, 1, 80)
+    pron_mes, bajo_mes, alto_mes = float(m1.iloc[0]), float(l1.iloc[0]), float(h1.iloc[0])
+
+    for e in errores:
+        st.error(e)
+    for a in avisos:
+        st.warning(a)
+
+    if total_t > 0 and (detalle is None or not errores):
+        if detalle is not None and len(detalle):
+            c1, c2, c3, c4, c5 = st.columns(5)
+            c1.metric("Toneladas", f"{total_t:,.1f}")
+            c2.metric("Bolsas", f"{detalle['bolsas'].sum():,.0f}")
+            c3.metric("Pedidos", f"{len(detalle)}")
+            c4.metric("Clientes", f"{detalle['cliente'].nunique()}")
+            kg_tot = detalle["peso_kg"].sum()
+            monto_ok = detalle["monto"].notna().all() and detalle["monto"].sum() > 0
+            c5.metric("Bs por kg", f"{detalle['monto'].sum() / kg_tot:,.2f}" if monto_ok else "n/d")
+            top = (detalle.groupby("cliente")["peso_kg"].sum().sort_values(ascending=False) / 1000).head(5)
+            st.caption("Mayores clientes del mes (t): " + " · ".join(f"{c}: {v:.1f}" for c, v in top.items()))
+        dentro = bajo_mes <= total_t <= alto_mes
+        st.write(f"**Pronóstico del modelo para {etiqueta(siguiente)}:** {pron_mes:,.1f} t "
+                 f"(intervalo 80 %: {bajo_mes:,.1f} a {alto_mes:,.1f} t). "
+                 f"El real, {total_t:,.1f} t, queda **{'dentro' if dentro else 'fuera'}** del intervalo.")
+
+    puede = (not errores) and total_t > 0
+    if st.button("Guardar y reentrenar", disabled=not puede):
+        guardar_mes(siguiente, float(total_t), detalle, pron_mes, bajo_mes, alto_mes, serie)
+        st.session_state["df_mes"] = vacio_mes()
+        st.session_state["ed_ver"] += 1
+        st.session_state["up_ver"] += 1
+        st.cache_resource.clear()
+        st.cache_data.clear()
+        st.rerun()
+
+    st.markdown("---")
+    st.subheader("Historial de seguimiento")
+    if os.path.exists(F_SEGUIMIENTO):
+        seg = pd.read_csv(F_SEGUIMIENTO, parse_dates=["mes"])
+        seg["error"] = seg["real"] - seg["pronostico"]
+        seg["error_pct"] = 100 * seg["error"] / seg["real"]
+        seg["dentro80"] = (seg["real"] >= seg["bajo80"]) & (seg["real"] <= seg["alto80"])
+        sesgo = 100 * seg["error"].sum() / seg["real"].sum()
+        ultimos = seg.tail(3)
+        if len(ultimos) == 3 and not ultimos["dentro80"].any():
+            st.error("Los últimos 3 meses cayeron fuera del intervalo de 80 %: el nivel de la demanda "
+                     "cambió. Conviene reentrenar con una ventana más reciente desde el notebook.")
+        elif not ultimos["dentro80"].all():
+            st.warning("Hay meses recientes fuera del intervalo de 80 %. Vigila el próximo cierre.")
         else:
-            st.write("Aún no hay meses registrados.")
+            st.success("Los últimos meses registrados están dentro del intervalo esperado.")
+        m1_, m2_, m3_ = st.columns(3)
+        m1_.metric("Meses registrados", len(seg))
+        m2_.metric("Sesgo acumulado", f"{sesgo:+.1f}%")
+        m3_.metric("Dentro del intervalo 80%", f"{100 * seg['dentro80'].mean():.0f}%")
+        ver = seg.copy()
+        ver["mes"] = ver["mes"].map(etiqueta)
+        ver = ver.rename(columns={"pronostico": "Pronóstico (t)", "bajo80": "Mín 80% (t)",
+                                  "alto80": "Máx 80% (t)", "real": "Real (t)", "error": "Error (t)",
+                                  "error_pct": "Error (%)", "dentro80": "Dentro 80%"})
+        st.dataframe(ver.round(1).set_index("mes"))
+    else:
+        st.write("Aún no hay meses registrados.")
 
 # ============================================================================= DATOS
 with t_dat:
@@ -510,22 +752,76 @@ with t_dat:
     st.download_button("Descargar serie (CSV)", sm.round(1).to_csv().encode("utf-8"),
                        file_name="serie_mensual.csv", mime="text/csv")
 
-    if os.path.exists(F_VENTAS):
-        st.subheader("Clientes (últimos 12 meses de ventas)")
-        v = pd.read_csv(F_VENTAS, parse_dates=["fecha"])
+    v = leer_ventas().dropna(subset=["fecha"])
+    if len(v):
+        st.subheader("Clientes y ventas")
         fin = v["fecha"].max()
-        rec = v[v["fecha"] > fin - pd.DateOffset(months=12)]
-        top = rec.groupby("cliente")["peso_kg"].sum().sort_values(ascending=False)
-        total_kg = top.sum()
-        tt = pd.DataFrame({
-            f"Volumen ({u_corta})": u(top.head(10) / 1000).round(0),
-            "Participación (%)": (100 * top.head(10) / total_kg).round(1),
-        })
-        c1, c2, c3 = st.columns(3)
-        c1.metric("Clientes activos", f"{top.size}")
-        c2.metric("Peso de los 5 mayores", f"{100 * top.head(5).sum() / total_kg:.0f}%")
-        c3.metric("Período", f"{(fin - pd.DateOffset(months=12)).strftime('%m/%Y')} a {fin.strftime('%m/%Y')}")
-        st.dataframe(tt)
+        anios_v = sorted(v["fecha"].dt.year.unique(), reverse=True)
+        opciones = ["Últimos 12 meses", "Último mes registrado", "Últimos 3 meses", "Todo el historial"] + \
+                   [f"Año {a}" for a in anios_v]
+        per = st.selectbox("Período", opciones)
+        if per.startswith("Año"):
+            sel = v[v["fecha"].dt.year == int(per.split()[1])]
+        elif per == "Todo el historial":
+            sel = v
+        else:
+            n_m = {"Últimos 12 meses": 12, "Último mes registrado": 1, "Últimos 3 meses": 3}[per]
+            sel = v[v["fecha"] >= (fin.to_period("M") - (n_m - 1)).start_time]
+
+        kg = sel["peso_kg"].sum()
+        c1, c2, c3, c4, c5 = st.columns(5)
+        c1.metric("Pedidos", f"{len(sel):,}")
+        c2.metric("Clientes activos", f"{sel['cliente'].nunique():,}")
+        c3.metric(f"Volumen ({u_corta})", f"{u(kg / 1000):,.{dec}f}")
+        c4.metric("Monto (Bs)", f"{sel['monto'].sum():,.0f}")
+        c5.metric("Bs por kg", f"{sel['monto'].sum() / kg:,.2f}" if kg > 0 and sel["monto"].notna().any() else "n/d")
+        st.caption(f"Datos hasta {fin.strftime('%d/%m/%Y')}. "
+                   f"Ventas registradas desde la app: {int(v['archivo'].astype(str).str.startswith('app').sum())}.")
+
+        g = sel.groupby("cliente").agg(kg=("peso_kg", "sum"), pedidos=("peso_kg", "size"),
+                                       monto=("monto", "sum")).sort_values("kg", ascending=False)
+        if len(g) and g["kg"].sum() > 0:
+            g["part"] = 100 * g["kg"] / g["kg"].sum()
+            top10 = g.head(10)
+            col_a, col_b = st.columns([3, 2])
+            with col_a:
+                tt = pd.DataFrame({
+                    f"Volumen ({u_corta})": u(top10["kg"] / 1000).round(dec),
+                    "Participación (%)": top10["part"].round(1),
+                    "Pedidos": top10["pedidos"],
+                    "Monto (Bs)": top10["monto"].round(0),
+                })
+                st.write(f"Principales clientes · los 5 mayores concentran el {g['part'].head(5).sum():.0f}% del volumen")
+                st.dataframe(tt)
+            with col_b:
+                fig, ax = plt.subplots(figsize=(5, 4))
+                ax.barh(top10.index[::-1], u(top10["kg"].values[::-1] / 1000), color="tab:blue")
+                ax.set_xlabel(unidad)
+                ax.grid(alpha=0.3, axis="x")
+                mostrar(fig)
+
+        st.subheader("Evolución mensual de pedidos y clientes")
+        mm = v.groupby(v["fecha"].dt.to_period("M").dt.start_time).agg(
+            kg=("peso_kg", "sum"), pedidos=("peso_kg", "size"), clientes=("cliente", "nunique"),
+            monto=("monto", "sum"))
+        fig, ax = plt.subplots(figsize=(11, 3.8))
+        rec = mm.iloc[-36:]
+        ax.plot(rec.index, rec["pedidos"], marker="o", ms=3, label="Pedidos", color="tab:blue")
+        ax.plot(rec.index, rec["clientes"], marker="o", ms=3, label="Clientes activos", color="tab:orange")
+        ax.grid(alpha=0.3)
+        ax.legend()
+        ax.set_title("Últimos 36 meses")
+        eje_fechas(ax, rec.index, cada=3)
+        mostrar(fig)
+        tm = pd.DataFrame({
+            f"Volumen ({u_corta})": u(mm["kg"] / 1000).round(dec),
+            "Pedidos": mm["pedidos"],
+            "Clientes": mm["clientes"],
+            "Bs por kg": (mm["monto"] / mm["kg"]).round(2),
+        }).iloc[-12:]
+        tm.index = [etiqueta(d) for d in tm.index]
+        st.dataframe(tm)
+
         if "precio_kg" in v.columns:
             pk = v.groupby(v["fecha"].dt.year)["precio_kg"].median()
             fig, ax = plt.subplots(figsize=(9, 3.5))
@@ -534,5 +830,14 @@ with t_dat:
             ax.set_title("Precio por kg por año")
             ax.grid(alpha=0.3)
             mostrar(fig)
+
+        st.subheader("Detalle de ventas del período")
+        det = sel.sort_values("fecha", ascending=False)[["fecha", "cliente", "nota", "bolsas", "peso_kg", "monto"]].copy()
+        det["fecha"] = det["fecha"].dt.strftime("%d/%m/%Y")
+        st.dataframe(det, height=300)
+        st.download_button("Descargar historial completo de ventas (CSV)",
+                           v.to_csv(index=False).encode("utf-8"),
+                           file_name="ventas_limpio.csv", mime="text/csv")
     else:
-        st.caption("Para ver clientes y precios, copia `ventas_limpio.csv` en la carpeta de la app.")
+        st.caption("Para ver clientes y precios, copia `ventas_limpio.csv` en la carpeta de la app "
+                   "o registra un mes con detalle en la pestaña Seguimiento.")
